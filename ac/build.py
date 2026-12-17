@@ -39,3 +39,30 @@ for path, digest in inputs.items():
         code = code.replace('emit(stage+detail+" error");','').replace('finish, report','finish').replace('$done, msg=>console.log(msg)','$done')
         assert 'AC-HBO-R3' not in code and 'emit(' not in code and 'trace(' not in code
     (out/Path(path).name).write_text(code)
+
+pin = "https://raw.githubusercontent.com/c0n2/Universal/8db2bd831eb1a3b3de0e8d96ae4a633186fecb91/ac/"
+for ext in ("plugin","srmodule"):
+    source, disney, hbo = [read(p,inputs[p]).splitlines() for p in
+        ("upstream/DualSubs.Universal."+ext,"testing/hbo-r1/AC-HBO-R1."+ext,"testing/hbo-r3/AC-HBO-R3."+ext)]
+    d = [l.replace("(cbcs|ctr|unenc|una-cbcs)", "(cbcs|ctr|unenc|una-cbcs|una-ctr)") for l in disney if r"\/disney\/" in l]
+    h = [re.sub(r"https://raw\.githubusercontent\.com/c0n2/Universal/[a-f0-9]+/testing/hbo-r3/",pin,l).replace("AC-HBO-R3-","AC-HBO-") for l in hbo if "script-path=" in l]
+    assert len(d)==(5 if ext=="plugin" else 4) and len(h)==3 and all(pin in l for l in h)
+    final=[]
+    for line in source:
+        if line.startswith("#!name"):
+            line="#!name = AC forever 1.8.4 RC1"
+        if r"\/disney\/" in line:
+            final.extend(d)
+            d=[]
+            continue
+        if re.search(r"DualSubs\.(?:HBO)?Max\.",line):
+            final.extend(h)
+            h=[]
+            continue
+        if line.startswith("force-http-engine-hosts"):
+            line+=", "+next(x for x in hbo if x.startswith("force-http-engine-hosts")).split("%APPEND% ")[1]
+        if line.startswith("Position ="):
+            line=line.replace('"Reverse","Forward"','"Forward","Reverse"')
+        final.append(line)
+    assert not d and not h
+    (out/("AC-Universal-RC1."+ext)).write_text("\n".join(final)+"\n")
