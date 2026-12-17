@@ -113,11 +113,22 @@ export default class AttrList {
 										// 兼容性修正
 										switch (this.platform) {
 											case "Apple":
-											case "Max":
 												// 只生成属性相同
 												if (playlist1?.OPTION.CHARACTERISTICS === playlist2?.OPTION.CHARACTERISTICS) {
 													option = setOption(playlist1, playlist2, type, this.platform, standard, device);
 													// option.OPTION.URI += `&lang=${languages[0]}`;
+												}
+												break;
+											case "Max":
+												// Allow a single same-group English CC / Chinese pair even when accessibility flags differ.
+												if (playlist1.OPTION.CHARACTERISTICS === playlist2.OPTION.CHARACTERISTICS ||
+													(playlists1.length === 1 && playlists2.length === 1 &&
+														/^(en|eng)(?:[- ]|$)/i.test(playlist1.OPTION.LANGUAGE) &&
+														/^(zh|cmn|zho)(?:-|$)/i.test(playlist2.OPTION.LANGUAGE) &&
+														playlist1.OPTION["GROUP-ID"] && playlist1.OPTION.URI && playlist2.OPTION.URI &&
+														(/public\.accessibility\.transcribes-spoken-dialog/i.test(playlist1.OPTION.CHARACTERISTICS ?? "") ||
+															/\b(CC|SDH)\b/i.test(playlist1.OPTION.NAME ?? "")))) {
+													option = setOption(playlist1, playlist2, type, this.platform, standard, device);
 												}
 												break;
 											default:
