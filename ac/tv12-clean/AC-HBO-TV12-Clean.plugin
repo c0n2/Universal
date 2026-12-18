@@ -1,0 +1,8 @@
+#!name = AC HBO TV12 Clean
+#!desc = HBO 官方英简双字幕 · 英文在上，简中在下 · 无报码
+[Script]
+http-response ^https?:\/\/(?:[^\/]+\.e\.hbo|[^\/]+\.pro?d\.media\.(?:max\.com|h264\.io)|manifests(?:\.v2)?\.api\.hbo\.com|[^\/]+\.hbomaxcdn\.com)(?::443)?\/[^?]*\.m3u8(?:\?|$) requires-body=1, script-path=https://raw.githubusercontent.com/c0n2/Universal/67bf57d51ac6660e5cd3ac21a5d84f2e7d2e4429/ac/tv12-clean/HBO.response.js, tag=AC-HBO-TV12-Clean-Playlist, timeout=4
+http-response ^https?:\/\/(?:[^\/]+\.e\.hbo|[^\/]+\.pro?d\.media\.(?:max\.com|h264\.io)|manifests(?:\.v2)?\.api\.hbo\.com|[^\/]+\.hbomaxcdn\.com)(?::443)?\/[^?]*\.(?:web)?vtt(?:$|\?) requires-body=1, script-path=https://raw.githubusercontent.com/c0n2/Universal/67bf57d51ac6660e5cd3ac21a5d84f2e7d2e4429/ac/tv12-clean/HBO.response.js, tag=AC-HBO-TV12-Clean-VTT, timeout=4
+
+[MITM]
+hostname = *.e.hbo, *.prod.media.max.com, *.prd.media.max.com, *.prod.media.h264.io, *.prd.media.h264.io, manifests.api.hbo.com, manifests.v2.api.hbo.com, *.hbomaxcdn.com
