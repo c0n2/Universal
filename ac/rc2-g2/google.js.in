@@ -1,0 +1,152 @@
+		// 仅在主清单明确不存在完整中文轨道时处理英文，官方轨超时不改用机器翻译。
+		// Translate English only without a full Chinese track. An official track timeout never enables the translator.
+		if (lang === "E" && !state.hasChinese && !state.tracks.some((t) => t.kind === "Z" || t.traditional) && other.session !== session) {
+			if (
+				concurrent ||
+				now < state.at ||
+				now - state.at >= 14400000 ||
+				!allowed.test(url) ||
+				!state.tracks.some((t) => t.kind === "E" && t.full === own.track)
+			)
+				return send("X");
+			const cool = read("googlePause");
+			if (cool.session === session && cool.until > now) return send(cool.reason || "PAUSE");
+			const endpoint = "https://translate.googleapis.com/translate_a/single?client=gtx&dt=t&sl=en&tl=zh-CN&q=";
+			const groups = [],
+				failed = new Map(),
+				translations = new Map();
+			// 每个批次独立校验。跳过不适合外发的台词，不影响同片段其他句子。
+			// Validate each batch separately and exclude unsuitable lines without dropping the rest of the segment.
+			for (const line of lines) {
+				const plain = line.value
+					.replace(/<[^>]*>/g, "")
+					.replace(/\s+/g, " ")
+					.trim();
+				if (!plain || /https?:\/\/|[\[［【]\s*[0-9０-９]{3}\s*[\]］】]/i.test(plain)) {
+					failed.set(line, "SKIP");
+					continue;
+				}
+				let piece;
+				try {
+					piece = encodeURIComponent(plain);
+				} catch {
+					failed.set(line, "SKIP");
+					continue;
+				}
+				if (piece.length > 3000) {
+					failed.set(line, "LONG");
+					continue;
+				}
+				let g = groups[groups.length - 1];
+				if (!g || g.items.length >= 30 || g.q.length + piece.length + 15 > 3000) {
+					if (groups.length >= 8) {
+						failed.set(line, "LIMIT");
+						continue;
+					}
+					g = { items: [], q: "" };
+					groups.push(g);
+				}
+				if (g.items.length) g.q += encodeURIComponent(" [" + ("00" + g.items.length).slice(-3) + "] ");
+				g.q += piece;
+				g.items.push(line);
+			}
+			let active = 0,
+				next = 0,
+				stopped = "",
+				timer,
+				closed = false;
+			const deadline = now + 6600;
+			function complete(reason) {
+				if (closed || ended) return;
+				closed = true;
+				if (timer && typeof clearTimeout === "function") clearTimeout(timer);
+				try {
+					if (read("master").session !== session || read("E").list !== own.list) return send("X");
+					for (const line of lines) {
+						const { i, pos, value } = line,
+							translated = translations.get(line);
+						const payload = translated ? value + newline + translated : "[G2 " + (failed.get(line) || reason || "WAIT") + "] " + value;
+						body[i] = body[i].slice(0, pos) + payload + body[i].slice(pos + value.length);
+					}
+					finish({ body: body.join("") });
+				} catch {
+					finish();
+				}
+			}
+			/**
+			 * 将中英文括号及全角数字还原为索引后，逐一验证顺序和数目。
+			 * Normalize Chinese bracket and digit variants and verify all indices before pairing.
+			 * @param {object} group 本批台词 / Current cues
+			 * @param {string} data 翻译响应 / Translation response
+			 * @returns {string} 失败短码或空字符串 / Error code or empty string
+			 */
+			function decode(group, data) {
+				if (typeof data !== "string" || data.length > 100000) return "DATA";
+				const rows = JSON.parse(data)?.[0];
+				if (!Array.isArray(rows) || !rows.length || rows.some((r) => !Array.isArray(r) || typeof r[0] !== "string")) return "DATA";
+				const parts = rows
+					.map((r) => r[0])
+					.join("")
+					.split(/[\[［【]\s*([0-9０-９]{3})\s*[\]］】]/);
+				if (parts.length !== 2 * group.items.length - 1) return "ALIGN";
+				const result = [];
+				for (let i = 0; i < group.items.length; i++) {
+					if (i && Number(parts[2 * i - 1].replace(/[０-９]/g, (d) => String(d.charCodeAt(0) - 65296))) !== i) return "ALIGN";
+					const zh = parts[2 * i].replace(/\s+/g, " ").trim();
+					if (!zh || zh.length > 1024 || /[\u0000-\u001f]/.test(zh)) return "DATA";
+					result.push(zh.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;"));
+				}
+				group.items.forEach((line, i) => translations.set(line, result[i]));
+				return "";
+			}
+			// 每次响应最多两个并发请求，共享截止时间。失败批次不重试，限流后暂停。
+			// Use two concurrent requests per response with a shared deadline, no retries and a rate-limit pause.
+			function schedule() {
+				if (closed || ended) return;
+				while (!stopped && active < 2 && next < groups.length) {
+					const left = deadline - Date.now();
+					if (left < 1000) {
+						stopped = "WAIT";
+						break;
+					}
+					const group = groups[next++];
+					let answered = false;
+					active++;
+					function reply(err, response, data) {
+						if (answered || closed || ended) return;
+						answered = true;
+						active--;
+						let error = "";
+						try {
+							if (read("master").session !== session || read("E").list !== own.list) return complete("X");
+							const status = parseInt(String(response?.status ?? response?.statusCode ?? "").replace(/^HTTP\/\S+\s+/i, ""), 10);
+							if (status >= 300 && status <= 599) error = "H" + status;
+							else if (err) error = /timeout|timed? ?out|-1001|超时/i.test(String(err)) ? "WAIT" : "NET";
+							else if (status !== 200) error = "HTTP";
+							else error = decode(group, data);
+						} catch {
+							error = "DATA";
+						}
+						if (error) {
+							for (const item of group.items) failed.set(item, error);
+							if (error !== "ALIGN") {
+								if (!stopped || error === "H429") stopped = error;
+								try {
+									write("googlePause", { session, reason: stopped, until: Date.now() + (stopped === "H429" ? 120000 : 15000) });
+								} catch {}
+							}
+						}
+						schedule();
+					}
+					try {
+						const timeoutMs = Math.min(5800, left);
+						$httpClient.get({ url: endpoint + group.q, timeout: timeoutMs, "auto-redirect": false, "auto-cookie": false }, reply);
+					} catch {
+						reply("network");
+					}
+				}
+				if (active === 0) complete(stopped);
+			}
+			if (typeof setTimeout === "function") timer = setTimeout(() => complete(stopped || "WAIT"), Math.max(1, deadline - Date.now()));
+			return schedule();
+		}
