@@ -1,0 +1,60 @@
+		// 仅供主动选择 Google 版的用户。只提交英文台词，不转发播放器地址、请求头或身份信息。
+		// Opt-in Google profile only. Send English text without player URLs, headers or credentials.
+		if (
+			lang === "E" && !state.hasChinese && !concurrent && now >= state.at && now - state.at < 14400000 &&
+			state.tracks.some((t) => t.kind === "E" && t.full === own.track) &&
+			!state.tracks.some((t) => t.kind === "Z" || t.traditional) &&
+			other.session !== session && allowed.test(url) && lines.length <= 80
+		) {
+			const plain = lines.map(({ value }) => value.replace(/<[^>]*>/g, "").replace(/\s+/g, " ").trim());
+			if (plain.some((line) => !line || /https?:\/\//i.test(line))) return finish();
+			// 翻译接口可能合并换行，用逐一核验的序号分隔台词。
+			// Translation can remove newlines. Use ordered, verifiable boundaries.
+			if (plain.some((line) => /[\[［]\s*\d{3}\s*[\]］]/.test(line))) return finish();
+			const query = encodeURIComponent(plain.map((line, n) => n ? "[" + ("00" + n).slice(-3) + "] " + line : line).join(" "));
+			if (query.length > 4800) return finish();
+			const cool = read("googlePause");
+			if (cool.session === session && cool.until > now) return finish();
+			const endpoint = "https://translate.googleapis.com/translate_a/single?client=gtx&dt=t&sl=en&tl=zh-CN&q=";
+			let timer, completed = false;
+			function translated(err, response, data) {
+				if (completed || ended) return;
+				completed = true;
+				if (timer && typeof clearTimeout === "function") clearTimeout(timer);
+				try {
+					if (read("master").session !== session || read("E").list !== own.list) return finish();
+					const status = parseInt(String(response?.status ?? response?.statusCode ?? "").replace(/^HTTP\/\S+\s+/i, ""), 10);
+					if (err || status !== 200 || typeof data !== "string" || data.length > 100000) {
+						write("googlePause", { session, until: Date.now() + (status === 429 ? 120000 : 15000) });
+						return finish();
+					}
+					const rows = JSON.parse(data)?.[0];
+					if (!Array.isArray(rows) || !rows.length || rows.some((r) => !Array.isArray(r) || typeof r[0] !== "string")) return finish();
+					// 严格检查行数，避免缺一句时把后续译文全部移位。
+					// Reject incomplete or reflowed translations instead of shifting later cues.
+					const parts = rows.map((r) => r[0]).join("").split(/[\[［]\s*(\d{3})\s*[\]］]/);
+					if (parts.length !== 2 * lines.length - 1) return finish();
+					const zh = [];
+					for (let n = 0; n < lines.length; n++) {
+						if (n && Number(parts[2 * n - 1]) !== n) return finish();
+						zh.push(parts[2 * n].trim());
+					}
+					if (zh.length !== lines.length || zh.some((line) => !line || line.length > 1024 || /[\u0000-\u001f]/.test(line))) return finish();
+					for (const [n, { i, pos, value }] of lines.entries()) {
+						const safe = zh[n].replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+						const end = pos + value.length;
+						body[i] = body[i].slice(0, end) + newline + safe + body[i].slice(end);
+					}
+					finish({ body: body.join("") });
+				} catch {
+					finish();
+				}
+			}
+			try {
+				if (typeof setTimeout === "function") timer = setTimeout(() => translated("timeout"), 2800);
+				$httpClient.get({ url: endpoint + query, timeout: 2500, "auto-redirect": false, "auto-cookie": false }, translated);
+			} catch {
+				translated("network");
+			}
+			return;
+		}
