@@ -1,0 +1,216 @@
+		// 仅在主清单明确不存在完整中文轨道时处理英文，官方轨超时不改用机器翻译。
+		// Translate English only without a full Chinese track. An official track timeout never enables the translator.
+		if (lang === "E" && !state.hasChinese && !state.tracks.some((t) => t.kind === "Z" || t.traditional) && other.session !== session) {
+			if (
+				concurrent ||
+				now < state.at ||
+				now - state.at >= 14400000 ||
+				!allowed.test(url) ||
+				!state.tracks.some((t) => t.kind === "E" && t.full === own.track)
+			)
+				return send("X");
+			const endpoint = "https://translate.googleapis.com/translate_a/single?client=gtx&dt=t&sl=en&tl=zh-CN&q=";
+			const groups = [],
+				failed = new Map(),
+				translations = new Map();
+			// 每个批次独立校验。跳过不适合外发的台词，不影响同片段其他句子。
+			// Validate each batch separately and exclude unsuitable lines without dropping the rest of the segment.
+			for (const line of lines) {
+				const plain = line.value
+					.replace(/<[^>]*>/g, "")
+					.replace(/\s+/g, " ")
+					.trim();
+				if (!plain || /https?:\/\/|[\[［【]\s*[0-9０-９]{3}\s*[\]］】]/i.test(plain)) {
+					failed.set(line, "SKIP");
+					continue;
+				}
+				let piece;
+				try {
+					piece = encodeURIComponent(plain);
+				} catch {
+					failed.set(line, "SKIP");
+					continue;
+				}
+				if (piece.length > 3000) {
+					failed.set(line, "LONG");
+					continue;
+				}
+				let g = groups[groups.length - 1];
+				if (!g || g.items.length >= 30 || g.q.length + piece.length + 15 > 3000) {
+					if (groups.length >= 8) {
+						failed.set(line, "LIMIT");
+						continue;
+					}
+					g = { items: [], q: "" };
+					groups.push(g);
+				}
+				if (g.items.length) g.q += encodeURIComponent(" [" + ("00" + g.items.length).slice(-3) + "] ");
+				g.q += piece;
+				g.items.push(line);
+			}
+			// 仅复用同一会话、同一字幕清单和相同内容的完整译文。覆盖固定数量的槽位。
+			// Reuse complete translations only for identical segments within the session and playlist. Bound storage by slot count.
+			const cacheKey = "translated." + (index % slots),
+				fingerprint = id(own.list + "." + index + "." + id(text)),
+				ticket = fingerprint + "." + now + "." + Math.random(),
+				deadline = now + 6600;
+			let next = 0,
+				timer,
+				wake,
+				closed = false;
+			function complete(reason) {
+				if (closed || ended) return;
+				closed = true;
+				if (typeof clearTimeout === "function") {
+					if (timer != null) clearTimeout(timer);
+					if (wake != null) clearTimeout(wake);
+				}
+				try {
+					if (read("master").session !== session || read("E").list !== own.list) return send("X");
+					if (!reason && translations.size === lines.length) {
+						try {
+							const values = lines.map((line) => translations.get(line));
+							if (JSON.stringify(values).length <= 32000) write(cacheKey, { fingerprint, values, at: Date.now() });
+						} catch {}
+					}
+					for (const line of lines) {
+						const { i, pos, value } = line,
+							translated = translations.get(line);
+						const payload = translated ? value + newline + translated : "[G3 " + (failed.get(line) || reason || "WAIT") + "] " + value;
+						body[i] = body[i].slice(0, pos) + payload + body[i].slice(pos + value.length);
+					}
+					finish({ body: body.join("") });
+				} catch {
+					finish();
+				}
+			}
+			/**
+			 * 将中英文括号及全角数字还原为索引后，逐一验证顺序和数目。
+			 * Normalize Chinese bracket and digit variants and verify all indices before pairing.
+			 * @param {object} group 本批台词 / Current cues
+			 * @param {string} data 翻译响应 / Translation response
+			 * @returns {string} 失败短码或空字符串 / Error code or empty string
+			 */
+			function decode(group, data) {
+				if (typeof data !== "string" || data.length > 100000) return "DATA";
+				const rows = JSON.parse(data)?.[0];
+				if (!Array.isArray(rows) || !rows.length || rows.some((r) => !Array.isArray(r) || typeof r[0] !== "string")) return "DATA";
+				const parts = rows
+					.map((r) => r[0])
+					.join("")
+					.split(/[\[［【]\s*([0-9０-９]{3})\s*[\]］】]/);
+				if (parts.length !== 2 * group.items.length - 1) return "ALIGN";
+				const result = [];
+				for (let i = 0; i < group.items.length; i++) {
+					if (i && Number(parts[2 * i - 1].replace(/[０-９]/g, (d) => String(d.charCodeAt(0) - 65296))) !== i) return "ALIGN";
+					const zh = parts[2 * i].replace(/\s+/g, " ").trim();
+					if (!zh || zh.length > 1024 || /[\u0000-\u001f]/.test(zh)) return "DATA";
+					result.push(zh.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;"));
+				}
+				group.items.forEach((line, i) => translations.set(line, result[i]));
+				return "";
+			}
+			/**
+			 * 跨集保留限流期限，其他错误不能覆盖仍生效的限流。
+			 * Keep rate limits across episodes and never shorten them on unrelated errors.
+			 * @param {string} error 请求错误码 / Request error code
+			 * @param {object} headers 响应头 / Response headers
+			 * @returns {void} 无返回值 / No result
+			 */
+			function pause(error, headers) {
+				const at = Date.now(),
+					prior = read("googlePause");
+				if (prior.reason === "H429" && prior.until > at && error !== "H429") return;
+				if (error !== "H429") {
+					write("googlePause", { session, reason: error, until: at + 15000 });
+					return;
+				}
+				const count = prior.reason === "H429" && prior.until > at - 3600000 ? Math.min(5, (prior.count || 1) + 1) : 1;
+				const delay = Math.min(1800000, 120000 * 2 ** (count - 1));
+				const header = Object.entries(headers || {}).find(([name]) => name.toLowerCase() === "retry-after");
+				const value = String(header?.[1] ?? "").trim();
+				let until = Math.max(prior.until || 0, at + delay);
+				if (/^\d+$/.test(value)) until = Math.max(until, Math.min(Number.MAX_SAFE_INTEGER, at + Number(value) * 1000));
+				else if (value && typeof Date.parse === "function") {
+					const date = Date.parse(value);
+					if (Number.isFinite(date)) until = Math.max(until, date);
+				}
+				write("googlePause", { reason: error, until, count });
+			}
+			// 每个响应串行翻译。跨分片通过短租约协调，持久化存储不提供原子锁。
+			// Serialize batches. Coordinate overlapping segments via a short lease, since the store has no atomic locks.
+			function schedule() {
+				if (closed || ended) return;
+				try {
+					if (read("master").session !== session || read("E").list !== own.list) return complete("X");
+					if (next >= groups.length) return complete("");
+					const at = Date.now(),
+						left = deadline - at;
+					const cached = read(cacheKey);
+					if (
+						!next &&
+						cached.fingerprint === fingerprint &&
+						at >= cached.at &&
+						at - cached.at < 1800000 &&
+						Array.isArray(cached.values) &&
+						cached.values.length === lines.length &&
+						cached.values.every((v) => typeof v === "string" && v && !/[\r\n<>]/.test(v))
+					) {
+						lines.forEach((line, i) => translations.set(line, cached.values[i]));
+						return complete("CACHE");
+					}
+					const cool = read("googlePause");
+					const legacy = JSON.parse($persistentStore.read("AC.TV13G2.googlePause") || "{}");
+					if ((cool.reason === "H429" && cool.until > at) || (legacy.reason === "H429" && legacy.until > at)) return complete("PAUSE");
+					if (cool.session === session && cool.until > at) return complete(cool.reason);
+					if (left < 1000) return complete("WAIT");
+					const gate = read("googleGate");
+					if (gate.until > at) {
+						const delay = gate.ticket ? Math.min(250, gate.until - at) : gate.until - at;
+						if (typeof setTimeout !== "function" || left < delay + 1000) return complete("WAIT");
+						wake = setTimeout(schedule, delay);
+						return;
+					}
+					if (!write("googleGate", { ticket, until: deadline + 500 }) || read("googleGate").ticket !== ticket) return complete("F");
+					const group = groups[next++];
+					let answered = false;
+					function reply(err, response, data) {
+						if (answered || closed || ended) return;
+						answered = true;
+						let error = "";
+						try {
+							const status = parseInt(String(response?.status ?? response?.statusCode ?? "").replace(/^HTTP\/\S+\s+/i, ""), 10);
+							if (status >= 300 && status <= 599) error = "H" + status;
+							else if (err) error = /timeout|timed? ?out|-1001|超时/i.test(String(err)) ? "WAIT" : "NET";
+							else if (status !== 200) error = "HTTP";
+							else error = decode(group, data);
+						} catch {
+							error = "DATA";
+						}
+						try {
+							if (error && error !== "ALIGN") pause(error, response?.headers);
+							else if (!error) {
+								const last = read("googlePause");
+								if (last.reason === "H429" && last.until <= Date.now()) write("googlePause", {});
+							}
+							if (read("googleGate").ticket === ticket) write("googleGate", { until: at + 500 });
+						} catch {
+							return complete(error || "F");
+						}
+						if (error && error !== "ALIGN") return complete(error);
+						if (error) for (const item of group.items) failed.set(item, error);
+						schedule();
+					}
+					try {
+						const timeoutMs = Math.min(5800, left);
+						$httpClient.get({ url: endpoint + group.q, timeout: timeoutMs, "auto-redirect": false, "auto-cookie": false }, reply);
+					} catch {
+						reply("network");
+					}
+				} catch {
+					complete("J");
+				}
+			}
+			if (typeof setTimeout === "function") timer = setTimeout(() => complete("WAIT"), Math.max(1, deadline - Date.now()));
+			return schedule();
+		}
